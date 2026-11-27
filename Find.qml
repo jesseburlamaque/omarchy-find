@@ -186,6 +186,7 @@ Item {
   }
 
   function close() {
+    root.deadPending = 0
     root.cancelProcs()
     root.aiCancel()
     // AI mode is derived from filterText, which close()/dismiss() don't
@@ -226,6 +227,7 @@ Item {
   // reason: every dismiss(), including this one, bumped the token before
   // the failing process could ever be correlated back to it).
   function dismiss(preserveHandoffAttempt) {
+    root.deadPending = 0
     root.cancelProcs()
     root.aiCancel(!preserveHandoffAttempt)
     root.aiSession = AiBackend.snapshot() // see close() — same stale-snapshot fix (QA P0-5)
@@ -485,7 +487,7 @@ Item {
 
     if (!wasCancelled && generation === root.searchGen) {
       root.applyMtimes(Backend.parseStatLines(text))
-    } else if (root.opened && root.rawItems.length > 0) {
+    } else if (root.opened && !root.searching && !root.mtimesLoaded && !root.isGoogleSearch && !root.isAiMode && root.rawItems.length > 0) {
       // A newer result set arrived while the previous stat batch was being
       // cancelled. Start metadata collection only after the old exit event.
       root.fetchMtimes()

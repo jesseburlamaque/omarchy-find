@@ -60,8 +60,11 @@ t("Backspace right after a dead key cancels it and is handled normally", () => {
   const r = B.composeDeadKey(TILDE, BACKSPACE, "\b")
   assert.deepStrictEqual({ consumed: r.consumed, pending: r.pending, insert: r.insert }, { consumed: false, pending: 0, insert: "" })
 })
-t("Enter / Esc / Tab cancel the dead key too", () => {
-  for (const ch of ["\r", "\u001b", "\t"]) assert.strictEqual(B.composeDeadKey(ACUTE, 0, ch).pending, 0)
+t("Enter / Esc / Tab / Delete cancel the dead key too", () => {
+  for (const ch of ["\r", "\u001b", "\t", "\x7f"]) {
+    const r = B.composeDeadKey(ACUTE, 0, ch)
+    assert.deepStrictEqual({ consumed: r.consumed, pending: r.pending, insert: r.insert }, { consumed: false, pending: 0, insert: "" })
+  }
 })
 t("a second dead key re-arms instead of inserting", () => {
   const r = B.composeDeadKey(TILDE, ACUTE, "")

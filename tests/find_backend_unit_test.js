@@ -120,6 +120,14 @@ const SYSTEM_FOLDERS = 2
   eq(r.warning, null, "trimmed/duplicate entries alone do not warrant a warning")
 }
 
+// Object.prototype keys must not be treated as already-seen duplicates.
+{
+  const r = Backend.mergeUserConfig('{"excludes": ["toString", "constructor", "toString"]}')
+  deepEq(r.config.excludes, ["toString", "constructor"],
+    "prototype property names are preserved and deduplicated normally")
+  eq(r.warning, null, "prototype property names warn about nothing")
+}
+
 // A non-string entry is a real mistake — reject the field, keep searching.
 {
   const r = Backend.mergeUserConfig('{"excludes": ["iCloud", 7]}')

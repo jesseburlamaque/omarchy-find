@@ -280,7 +280,7 @@ function defaultUserConfig() {
 function coerceExcludes(value) {
   if (!Array.isArray(value)) return undefined
   var out = []
-  var seen = {}
+  var seen = Object.create(null)
   for (var i = 0; i < value.length && out.length < MAX_USER_EXCLUDES; i++) {
     if (typeof value[i] !== "string") return undefined
     var pattern = value[i].trim()
@@ -661,8 +661,9 @@ function composeDeadKey(pending, key, text) {
   // text "" is a bare modifier (Shift/Ctrl/...): keep the dead key armed.
   if (!pending || text === "") return { consumed: false, pending: pending || 0, insert: "" }
   var d = DEAD_KEYS[pending]
-  // Backspace/Enter/Esc/Tab and other control characters cancel the composition and are handled normally.
-  if (text.length !== 1 || text.charCodeAt(0) < 32) return { consumed: false, pending: 0, insert: "" }
+  // Backspace/Delete/Enter/Esc/Tab and other control characters cancel the composition and are handled normally.
+  var code = text.charCodeAt(0)
+  if (text.length !== 1 || code < 32 || code === 127) return { consumed: false, pending: 0, insert: "" }
   var insert = d.map[text] !== undefined ? d.map[text] : (text === " " ? d.ch : d.ch + text)
   return { consumed: true, pending: 0, insert: insert }
 }
