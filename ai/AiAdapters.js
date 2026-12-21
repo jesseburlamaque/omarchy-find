@@ -40,6 +40,15 @@ function uuidv4() {
     h.substr(16, 4) + "-" + h.substr(20, 12)
 }
 
+// Upper bound for adapter-held fallback text (1 char past AiBackend's
+// MAX_ANSWER_CHARS so truncation still triggers if only the fallback is used).
+var MAX_FINAL_TEXT_CHARS = 64 * 1024 + 1
+
+function capFinalText(s) {
+  var text = String(s || "")
+  return text.length > MAX_FINAL_TEXT_CHARS ? text.slice(0, MAX_FINAL_TEXT_CHARS) : text
+}
+
 function safeParse(line) {
   var text = String(line === undefined || line === null ? "" : line).trim()
   if (text.length === 0) return undefined
@@ -156,7 +165,7 @@ var claudeAdapter = {
       } else if (typeof obj.result === "string") {
         // Authoritative fallback only — AiBackend only uses this if no text
         // deltas were captured at all (defense in depth, not the primary path).
-        ps.finalText = obj.result
+        ps.finalText = capFinalText(obj.result)
       }
     }
     return events
@@ -230,7 +239,7 @@ var codexAdapter = {
             ps.itemTextLen[key] = full.length
             if (itype === "agent_message") {
               events.push({ type: "text", text: delta })
-              ps.finalText = full
+              ps.finalText = capFinalText(full)
             } else {
               events.push({ type: "activity", activity: "thinking" })
             }
@@ -341,7 +350,10 @@ var agyAdapter = {
       if (step.step_type === "agent_response") {
         if (typeof step.text_delta === "string" && step.text_delta.length > 0) {
           events.push({ type: "text", text: step.text_delta })
-          ps.finalText = (ps.finalText || "") + step.text_delta
+          var curFinal = ps.finalText || ""
+          if (curFinal.length < MAX_FINAL_TEXT_CHARS) {
+            ps.finalText = capFinalText(curFinal + step.text_delta)
+          }
         }
       } else if (step.step_type === "tool_call" || step.step_type === "tool_use") {
         var toolName = String(step.tool || step.name || "").toLowerCase()
@@ -360,7 +372,7 @@ var agyAdapter = {
     if (kind === "result") {
       var result = obj.result || {}
       if (typeof result.response === "string" && result.response.length > 0) {
-        ps.finalText = result.response
+        ps.finalText = capFinalText(result.response)
       }
       if (result.status && result.status !== "SUCCESS") {
         events.push({ type: "error", message: String(result.error || result.message || "Antigravity reported an error") })
@@ -442,7 +454,7 @@ var opencodeAdapter = {
           var delta = full.slice(prevLen)
           ps.lastTextLen = full.length
           events.push({ type: "text", text: delta })
-          ps.finalText = full
+          ps.finalText = capFinalText(full)
         }
       } else if (part.type === "web_search" || part.type === "tool") {
         events.push({ type: "tool", tool: "web_search" })
@@ -458,11 +470,11 @@ var opencodeAdapter = {
           var delta = textVal.slice(prevLen)
           ps.lastTextLen = textVal.length
           events.push({ type: "text", text: delta })
-          ps.finalText = textVal
+          ps.finalText = capFinalText(textVal)
         } else if (prevLen === 0) {
           events.push({ type: "text", text: textVal })
           ps.lastTextLen = textVal.length
-          ps.finalText = textVal
+          ps.finalText = capFinalText(textVal)
         }
       }
     } else if (obj.type === "error") {
@@ -512,8 +524,12 @@ var piAdapter = {
   // likewise bound correctly, but keeping -p+prompt adjacent removes any
   // ambiguity). Options are grouped BEFORE -p so --model can never be
   // mistaken for the prompt value.
+  //
+  // Pass --no-tools so headless overlay queries cannot run Pi's default
+  // shell or file-write tools without interactive approval; full tool access
+  // is restored when the user hands off to the terminal via buildResume().
   buildRun: function(prompt, sessionRef, config) {
-    var argv = ["pi", "--mode", "json"]
+    var argv = ["pi", "--mode", "json", "--no-tools"]
     if (config && config.model) argv.push("--model", config.model)
     argv.push("-p", prompt)
     return argv
@@ -586,7 +602,7 @@ var piAdapter = {
           var part = msg.content[i]
           if (part && part.type === "text" && typeof part.text === "string") full += part.text
         }
-        if (full.length > 0) ps.finalText = full
+        if (full.length > 0) ps.finalText = capFinalText(full)
       }
       return events
     }

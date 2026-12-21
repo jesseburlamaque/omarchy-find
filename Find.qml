@@ -1720,8 +1720,10 @@ Item {
                     ? s.displayedText + "\n\n⚠ " + msg
                     : msg
                 }
-                textFormat: Text.MarkdownText
-                onLinkActivated: function(link) { Qt.openUrlExternally(link) }
+                // Render streamed agent text strictly as plain text so untrusted
+                // Markdown/HTML (e.g. remote images) cannot trigger external
+                // resource loads inside the shared omarchy-shell process.
+                textFormat: Text.PlainText
                 wrapMode: Text.Wrap
                 // Only redden the whole block when there's nothing but the
                 // error to show — a retained partial answer should read as

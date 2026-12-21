@@ -326,12 +326,15 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
   const pIdx = argv.indexOf("-p")
   eq(argv[pIdx + 1], "hello", "pi buildRun binds the prompt as -p's own value (value-taking, like agy's --print)")
   assert(argv.indexOf("--mode") !== -1 && argv[argv.indexOf("--mode") + 1] === "json", "pi buildRun streams NDJSON events")
+  assert(argv.indexOf("--no-tools") !== -1, "pi buildRun disables tools in headless overlay mode so shell/file-write tools cannot run without approval")
+  assert(argv.indexOf("--no-tools") < pIdx, "pi buildRun places --no-tools before -p")
   const argvModel = adapter.buildRun("hello", null, { model: "opencode-go/qwen3.8-flash" })
   assert(argvModel.indexOf("--model") !== -1 && argvModel.indexOf("opencode-go/qwen3.8-flash") !== -1, "pi buildRun with explicit model includes --model")
   assert(argvModel.indexOf("--model") < argvModel.indexOf("-p"), "pi buildRun groups options before -p so --model can never be read as the prompt")
 
   const resumeArgv = adapter.buildResume("01a0736b-5551-7689-99ae-b04e08489f3a", AiConfig.defaults())
   eq(resumeArgv[0], "pi", "pi buildResume calls the pi binary")
+  assert(resumeArgv.indexOf("--no-tools") === -1, "pi buildResume restores full interactive tools after terminal handoff")
   assert(resumeArgv.indexOf("--session-id") !== -1 && resumeArgv.indexOf("01a0736b-5551-7689-99ae-b04e08489f3a") !== -1, "pi buildResume resumes the exact session id")
   const resumeArgvModel = adapter.buildResume("sess-x", { model: "opencode/hy3-free" })
   assert(resumeArgvModel.indexOf("--model") !== -1 && resumeArgvModel.indexOf("opencode/hy3-free") !== -1, "pi buildResume with explicit model includes --model")
@@ -1103,6 +1106,110 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
     eq(h4.state.dismissed, 1, "a fast successful exit still dismisses immediately, without waiting for grace")
     eq(h4.state.notified.length, 0, "no notification on a clean success")
   }
+}
+
+// ----------------------------------------- marketplace hardening tests ----
+
+{
+  // 1. Streaming answer size cap (AiBackend): multi-chunk overflow must stop
+  // growing rawText/pendingText past MAX_ANSWER_CHARS + TRUNCATED_NOTICE,
+  // append TRUNCATED_NOTICE exactly once, keep rawText === displayedText +
+  // pendingText through full draining, and ignore further chunks.
+  AiBackend.loadConfig(JSON.stringify({ agent: "claude" }))
+  const cap = AiBackend.MAX_ANSWER_CHARS
+  const notice = AiBackend.TRUNCATED_NOTICE
+  const { generation } = AiBackend.beginGeneration("huge answer")
+
+  const chunk = "A".repeat(20000)
+  let snap = null
+  for (let i = 0; i < 10; i++) {
+    snap = AiBackend.handleLine(generation, JSON.stringify({
+      type: "stream_event",
+      event: { type: "content_block_delta", delta: { type: "text_delta", text: chunk } }
+    }))
+  }
+  assert(snap && snap.truncated === true, "streaming answer exceeding MAX_ANSWER_CHARS sets truncated=true")
+  eq(snap.rawText.length, cap + notice.length, "rawText is capped strictly at MAX_ANSWER_CHARS + TRUNCATED_NOTICE")
+  assert(snap.rawText.endsWith(notice), "truncated answer ends with TRUNCATED_NOTICE")
+  eq(snap.rawText.split(notice).length - 1, 1, "TRUNCATED_NOTICE is appended exactly once across subsequent chunks")
+  eq(snap.rawText, snap.displayedText + snap.pendingText, "rawText === displayedText + pendingText holds after truncation")
+
+  AiBackend.handleExit(generation, 0)
+  for (let i = 0; i < 5000 && AiBackend.snapshot().state !== AiBackend.State.Ready; i++) {
+    AiBackend.tick()
+  }
+  const done = AiBackend.snapshot()
+  eq(done.state, AiBackend.State.Ready, "truncated session still drains cleanly to Ready")
+  eq(done.displayedText, done.rawText, "draining a truncated answer reveals the exact capped text + notice")
+  eq(done.pendingText, "", "pendingText is empty once drained")
+
+  // Exact-boundary case: chunk 1 fills MAX_ANSWER_CHARS exactly (not yet
+  // truncated), chunk 2 adds 1 char -> triggers truncation notice once.
+  const b2 = AiBackend.beginGeneration("exact boundary")
+  const exact = "B".repeat(cap)
+  let s1 = AiBackend.handleLine(b2.generation, JSON.stringify({
+    type: "stream_event",
+    event: { type: "content_block_delta", delta: { type: "text_delta", text: exact } }
+  }))
+  assert(s1.truncated === false, "filling exactly MAX_ANSWER_CHARS does not mark truncated yet")
+  eq(s1.rawText.length, cap, "exact-cap chunk retains full MAX_ANSWER_CHARS")
+  let s2 = AiBackend.handleLine(b2.generation, JSON.stringify({
+    type: "stream_event",
+    event: { type: "content_block_delta", delta: { type: "text_delta", text: "X" } }
+  }))
+  assert(s2.truncated === true, "one char past MAX_ANSWER_CHARS triggers truncation")
+  eq(s2.rawText.length, cap + notice.length, "exact-boundary overflow appends TRUNCATED_NOTICE once")
+  let s3 = AiBackend.handleLine(b2.generation, JSON.stringify({
+    type: "stream_event",
+    event: { type: "content_block_delta", delta: { type: "text_delta", text: "Y".repeat(1000) } }
+  }))
+  eq(s3.rawText.length, cap + notice.length, "subsequent chunks after boundary truncation are ignored")
+
+  // 2. Stderr buffer cap: noisy stderr cannot grow unbounded in memory.
+  const b3 = AiBackend.beginGeneration("noisy stderr")
+  for (let i = 0; i < 20; i++) {
+    AiBackend.handleStderrChunk(b3.generation, "E".repeat(4000))
+  }
+  eq(AiBackend.session.stderrText.length, AiBackend.MAX_STDERR_CHARS, "stderrText is strictly capped at MAX_STDERR_CHARS")
+
+  // 3. Adapter fallback buffer cap (agyAdapter accumulates text_delta into ps.finalText).
+  const agy = AiAdapters.get("agy")
+  const agyPs = {}
+  const agyChunk = "D".repeat(20000)
+  for (let i = 0; i < 10; i++) {
+    agy.parseLine(JSON.stringify({
+      event: "step_update",
+      step_update: { step_type: "agent_response", text_delta: agyChunk }
+    }), agyPs)
+  }
+  assert(agyPs.finalText.length <= AiAdapters.MAX_FINAL_TEXT_CHARS, "agyAdapter ps.finalText stays bounded at MAX_FINAL_TEXT_CHARS")
+
+  AiBackend.cancel()
+}
+
+{
+  // 4. QML UI safety & Qt 6.12 compatibility regression checks on Find.qml and Widget.qml.
+  const rootDir = path.join(__dirname, "..")
+  const findQml = fs.readFileSync(path.join(rootDir, "Find.qml"), "utf8")
+  const widgetQml = fs.readFileSync(path.join(rootDir, "Widget.qml"), "utf8")
+
+  assert(findQml.indexOf("Text.MarkdownText") === -1, "Find.qml does not render untrusted text with Text.MarkdownText")
+  assert(findQml.indexOf("Text.RichText") === -1, "Find.qml does not render text with Text.RichText")
+  assert(findQml.indexOf("Text.AutoText") === -1, "Find.qml does not use Text.AutoText")
+  assert(findQml.indexOf("onLinkActivated") === -1, "Find.qml does not attach onLinkActivated to untrusted text")
+
+  const textBlocks = findQml.match(/\bText\s*\{/g) || []
+  const plainTextFormats = findQml.match(/textFormat:\s*Text\.PlainText/g) || []
+  assert(textBlocks.length > 0, "Find.qml contains Text elements")
+  eq(plainTextFormats.length, textBlocks.length, "every Text element in Find.qml explicitly sets textFormat: Text.PlainText")
+
+  // Strip comments and check for unqualified Color.* (Qt 6.12 compatibility).
+  const stripComments = src => src.replace(/\/\/[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "")
+  const findCode = stripComments(findQml)
+  const widgetCode = stripComments(widgetQml)
+  assert(findCode.indexOf("import qs.Commons as Commons") !== -1, "Find.qml imports qs.Commons as Commons for Qt 6.12")
+  assert(!/(^|[^A-Za-z0-9_.])Color\./m.test(findCode), "Find.qml has no unqualified Color.* references")
+  assert(!/(^|[^A-Za-z0-9_.])Color\./m.test(widgetCode), "Widget.qml has no unqualified Color.* references")
 }
 
 // ------------------------------------------------------------- summary ----

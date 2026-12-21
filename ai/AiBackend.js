@@ -59,6 +59,12 @@ var State = {
 // instead of ever being dumped by a deadline.
 var DRAIN_RAMP_ACCEL = 2
 
+// Hard upper bounds for streamed in-memory buffers so a runaway or massive
+// agent response cannot exhaust memory inside the shared omarchy-shell process.
+var MAX_ANSWER_CHARS = 64 * 1024
+var MAX_STDERR_CHARS = 16 * 1024
+var TRUNCATED_NOTICE = "\n\n… [output truncated]"
+
 var Activity = {
   None: null,
   Thinking: "thinking",
@@ -157,6 +163,7 @@ function beginGeneration(promptText) {
       state: State.Error,
       activity: null,
       rawText: "", displayedText: "", pendingText: "",
+      truncated: false,
       startedAt: Date.now(),
       canHandoff: false,
       errorMessage: errorMsg,
@@ -179,6 +186,7 @@ function beginGeneration(promptText) {
     state: State.Starting,
     activity: null,
     rawText: "", displayedText: "", pendingText: "",
+    truncated: false,
     startedAt: Date.now(),
     canHandoff: false,
     errorMessage: null,
@@ -272,13 +280,30 @@ function applyEvent(ev) {
 
 function appendText(delta) {
   if (!delta || !session) return
+  if (session.truncated) return
+  var text = String(delta)
+  if (text.length === 0) return
   // EVERY character goes through the paced typewriter in tick() — there is
   // deliberately no first-chunk immediate-render fast path anymore (live
   // feedback: even an 80-char "first sentence" flash reads as a burst, and
   // the CLIs' first delta is often a whole sentence). TTFC is still ~one
   // display tick (16ms) since the drain timer runs the whole time.
-  session.rawText += delta
-  session.pendingText += delta
+  var remaining = MAX_ANSWER_CHARS - session.rawText.length
+  if (remaining <= 0) {
+    session.rawText += TRUNCATED_NOTICE
+    session.pendingText += TRUNCATED_NOTICE
+    session.truncated = true
+    return
+  }
+  if (text.length > remaining) {
+    var slice = text.slice(0, remaining)
+    session.rawText += slice + TRUNCATED_NOTICE
+    session.pendingText += slice + TRUNCATED_NOTICE
+    session.truncated = true
+    return
+  }
+  session.rawText += text
+  session.pendingText += text
 }
 
 function setError(message, kind) {
@@ -305,7 +330,11 @@ function setError(message, kind) {
 
 function handleStderrChunk(gen, chunk) {
   if (isStale(gen)) return
-  session.stderrText += String(chunk || "")
+  if (session.stderrText.length >= MAX_STDERR_CHARS) return
+  var text = String(chunk || "")
+  if (text.length === 0) return
+  var remaining = MAX_STDERR_CHARS - session.stderrText.length
+  session.stderrText += text.length > remaining ? text.slice(0, remaining) : text
 }
 
 // exitCode: the OS exit code of the (setsid-wrapped) agent process.
@@ -427,6 +456,7 @@ function snapshot() {
       state: State.Idle,
       activity: null,
       rawText: "", displayedText: "", pendingText: "",
+      truncated: false,
       prompt: "",
       canHandoff: false,
       errorMessage: disp.supported ? null : ("Unsupported agent \"" + disp.agentId + "\" in ai.json"),
@@ -449,6 +479,7 @@ function snapshot() {
     rawText: session.rawText,
     displayedText: session.displayedText,
     pendingText: session.pendingText,
+    truncated: !!session.truncated,
     prompt: session.prompt || "",
     canHandoff: session.canHandoff,
     errorMessage: session.errorMessage,
