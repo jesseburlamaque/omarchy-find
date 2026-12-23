@@ -122,10 +122,11 @@ function agentDisplay() {
 // -------------------------------------------------------- generation ------
 
 // Starts a brand-new generation, tearing down whatever was active first (at
-// most one AiSession is ever alive). Returns { generation, argv } where argv
-// is already wrapped for process-group isolation (see wrapForGroup) and
-// ready to assign directly to Process.command — or argv: null if the
-// configured agent isn't a known adapter (unsupported-agent config error).
+// most one AiSession is ever alive). Returns { generation, argv, stdin }
+// where argv is already wrapped for process-group isolation (see wrapForGroup)
+// and ready to assign directly to Process.command while stdin carries the
+// private prompt payload written on Process.onStarted — or argv: null /
+// stdin: null if the configured agent isn't a known adapter.
 function beginGeneration(promptText) {
   session = null
   parserState = null
@@ -173,7 +174,7 @@ function beginGeneration(promptText) {
       prompt: promptText,
       config: frozenConfig
     }
-    return { generation: gen, argv: null }
+    return { generation: gen, argv: null, stdin: null }
   }
 
   var sessionRef = adapter.capabilities.continuity === "caller-id" ? adapter.createSessionRef() : null
@@ -202,8 +203,12 @@ function beginGeneration(promptText) {
   }
   parserState = {}
 
-  var argv = adapter.buildRun(promptText, sessionRef, runtimeConfig)
-  return { generation: gen, argv: wrapForGroup(argv) }
+  var runSpec = adapter.buildRun(promptText, sessionRef, runtimeConfig)
+  return {
+    generation: gen,
+    argv: wrapForGroup(runSpec.argv),
+    stdin: runSpec.stdin
+  }
 }
 
 function isStale(gen) {

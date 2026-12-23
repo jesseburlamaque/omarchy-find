@@ -688,22 +688,23 @@ Item {
     return slot === "A" ? aiProcA : (slot === "B" ? aiProcB : null)
   }
 
-  // Assigns argv to a free slot immediately, or queues it if both slots are
-  // still busy (QA P0-1) — NEVER touches a Process whose `running` is true.
-  function aiDispatchOrQueue(generation, argv) {
+  // Assigns argv + private stdin payload to a free slot immediately, or queues
+  // it if both slots are still busy (QA P0-1) — NEVER touches a Process whose
+  // `running` is true.
+  function aiDispatchOrQueue(generation, argv, stdinPayload) {
+    var payload = typeof stdinPayload === "string" ? stdinPayload : ""
     var proc = root.aiFreeProc()
     if (!proc) {
-      root.aiPendingSpawn = { generation: generation, argv: argv }
+      root.aiPendingSpawn = { generation: generation, argv: argv, stdin: payload }
       return
     }
     root.aiPendingSpawn = null
     proc.gen = generation
-    // Quickshell 0.3.0 quirk: with stdinEnabled=false (the default) it calls
-    // closeWriteChannel() BEFORE QProcess::start(), where Qt ignores it — so
-    // the child inherits a forever-open stdin pipe. codex exec waits for
-    // stdin EOF before emitting anything and hangs indefinitely. Workaround:
-    // spawn with stdin enabled, then flip it off in onStarted, where the
-    // setter closes the live process's write channel and the child sees EOF.
+    // Keep prompts off argv (visible to local process inspection): enable
+    // stdin before starting, write the prompt payload in onStarted, then
+    // immediately close the write channel (`stdinEnabled = false`) so the
+    // child receives the full prompt followed by EOF.
+    proc.stdinPayload = payload
     proc.stdinEnabled = true
     proc.command = argv
     proc.running = true
@@ -720,7 +721,8 @@ Item {
     var pending = root.aiPendingSpawn
     root.aiPendingSpawn = null
     proc.gen = pending.generation
-    proc.stdinEnabled = true // see aiDispatchOrQueue — closed again in onStarted
+    proc.stdinPayload = pending.stdin || ""
+    proc.stdinEnabled = true // prompt written and stdin closed in onStarted
     proc.command = pending.argv
     proc.running = true
   }
@@ -751,7 +753,7 @@ Item {
     root.aiSession = AiBackend.snapshot()
     root.aiHandoffError = ""
     if (!result.argv) return // unsupported-agent config error, already reflected above
-    root.aiDispatchOrQueue(result.generation, result.argv)
+    root.aiDispatchOrQueue(result.generation, result.argv, result.stdin)
   }
 
   function onAiLine(gen, line) {
@@ -770,7 +772,15 @@ Item {
 
   function aiCopyAnswer() {
     if (!root.aiSession || root.aiSession.state === "idle" || !root.aiSession.rawText) return
-    Quickshell.execDetached(["wl-copy", root.aiSession.rawText])
+    var payload = root.aiSession.rawText
+    if (aiCopyProc.running) {
+      aiCopyProc.queuedPayload = payload
+      return
+    }
+    aiCopyProc.stdinPayload = payload
+    aiCopyProc.stdinEnabled = true
+    aiCopyProc.command = ["sh", "-c", "exec wl-copy --type text/plain >/dev/null 2>&1"]
+    aiCopyProc.running = true
   }
 
   // Ready -> resume the finished session in a terminal; but if the visible
@@ -1025,11 +1035,17 @@ Item {
   Process {
     id: aiProcA
     property int gen: 0
-    // Closes the child's stdin (EOF) — see the comment in aiDispatchOrQueue.
-    onStarted: aiProcA.stdinEnabled = false
+    property string stdinPayload: ""
+    // Writes the private prompt over stdin and closes the write channel (EOF).
+    onStarted: {
+      if (aiProcA.stdinPayload.length > 0) aiProcA.write(aiProcA.stdinPayload)
+      aiProcA.stdinPayload = ""
+      aiProcA.stdinEnabled = false
+    }
     stdout: SplitParser { onRead: function(line) { root.onAiLine(aiProcA.gen, line) } }
     stderr: SplitParser { onRead: function(line) { root.onAiStderr(aiProcA.gen, line) } }
     onExited: function(exitCode) {
+      aiProcA.stdinPayload = ""
       aiKillFallbackTimerA.stop()
       aiKillFallbackTimerA.targetPid = null
       root.onAiExit(aiProcA.gen, exitCode)
@@ -1042,15 +1058,53 @@ Item {
   Process {
     id: aiProcB
     property int gen: 0
-    // Closes the child's stdin (EOF) — see the comment in aiDispatchOrQueue.
-    onStarted: aiProcB.stdinEnabled = false
+    property string stdinPayload: ""
+    // Writes the private prompt over stdin and closes the write channel (EOF).
+    onStarted: {
+      if (aiProcB.stdinPayload.length > 0) aiProcB.write(aiProcB.stdinPayload)
+      aiProcB.stdinPayload = ""
+      aiProcB.stdinEnabled = false
+    }
     stdout: SplitParser { onRead: function(line) { root.onAiLine(aiProcB.gen, line) } }
     stderr: SplitParser { onRead: function(line) { root.onAiStderr(aiProcB.gen, line) } }
     onExited: function(exitCode) {
+      aiProcB.stdinPayload = ""
       aiKillFallbackTimerB.stop()
       aiKillFallbackTimerB.targetPid = null
       root.onAiExit(aiProcB.gen, exitCode)
       Qt.callLater(root.aiTryDispatchPending)
+    }
+  }
+
+  // Copies AI answers over stdin (never argv) so private response text is not
+  // exposed to local process inspection and leading dashes are never parsed as
+  // wl-copy flags. Redirecting stdout/stderr lets wl-copy's background daemon
+  // detach immediately without holding this Process open.
+  Process {
+    id: aiCopyProc
+    property string stdinPayload: ""
+    property string queuedPayload: ""
+    onStarted: {
+      if (aiCopyProc.stdinPayload.length > 0) aiCopyProc.write(aiCopyProc.stdinPayload)
+      aiCopyProc.stdinPayload = ""
+      aiCopyProc.stdinEnabled = false
+    }
+    onExited: function() {
+      aiCopyProc.stdinPayload = ""
+      if (aiCopyProc.queuedPayload.length > 0) {
+        var next = aiCopyProc.queuedPayload
+        aiCopyProc.queuedPayload = ""
+        Qt.callLater(function() {
+          if (aiCopyProc.running) {
+            aiCopyProc.queuedPayload = next
+            return
+          }
+          aiCopyProc.stdinPayload = next
+          aiCopyProc.stdinEnabled = true
+          aiCopyProc.command = ["sh", "-c", "exec wl-copy --type text/plain >/dev/null 2>&1"]
+          aiCopyProc.running = true
+        })
+      }
     }
   }
 

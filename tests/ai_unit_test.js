@@ -149,17 +149,35 @@ function drainToReady(maxTicks) {
   assert(AiAdapters.uuidv4() !== AiAdapters.uuidv4(), "uuidv4 is not constant across calls")
 }
 
-// argv safety: prompt must always be a single literal argv element, never
-// concatenated into another string, for every adapter.
+// Prompt privacy: no adapter may ever place the user's prompt in argv
+// (readable via /proc/<pid>/cmdline). Every buildRun() must return
+// { argv: string[], stdin: string } with the prompt transported exclusively
+// over stdin — both with default config and with an explicit model override.
 for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
   const adapter = AiAdapters.get(id)
   assert(adapter !== null, "adapter registered: " + id)
-  const nasty = "\"'; $(echo hi) `uname` | ; \n中文 🚀"
+  const sentinel = "PRIVATE_TOKEN_9f8e7d6c"
+  const nasty = sentinel + " \"'; $(echo hi) `uname` | ; \n--flag 中文 🚀"
   const sessionRef = adapter.capabilities.continuity === "caller-id" ? adapter.createSessionRef() : null
-  const argv = adapter.buildRun(nasty, sessionRef, AiConfig.defaults())
-  assert(Array.isArray(argv), id + ".buildRun returns an array")
-  assert(argv.indexOf(nasty) !== -1, id + ".buildRun keeps the prompt as one literal argv element")
-  for (const part of argv) assert(typeof part === "string", id + ".buildRun argv elements are all strings")
+  for (const cfg of [AiConfig.defaults(), Object.assign({}, AiConfig.defaults(), { model: "test/model-1" })]) {
+    const spec = adapter.buildRun(nasty, sessionRef, cfg)
+    assert(spec && typeof spec === "object", id + ".buildRun returns a { argv, stdin } spec")
+    assert(Array.isArray(spec.argv), id + ".buildRun returns an argv array")
+    assert(typeof spec.stdin === "string" && spec.stdin.length > 0, id + ".buildRun returns a non-empty stdin payload")
+    for (const part of spec.argv) {
+      assert(typeof part === "string", id + ".buildRun argv elements are all strings")
+      assert(part.indexOf(sentinel) === -1 && part.indexOf(nasty) === -1,
+        id + ".buildRun never exposes the prompt in child-process argv")
+    }
+    if (id === "agy") {
+      assert(spec.stdin.endsWith("\n"), "agy.buildRun terminates NDJSON stdin frame with newline")
+      eq(spec.stdin.trim().indexOf("\n"), -1, "agy.buildRun encodes prompt as a single NDJSON line")
+      const frame = JSON.parse(spec.stdin)
+      eq(frame, { event: "user", message: { content: nasty } }, "agy.buildRun encodes exact stream-json user frame on stdin")
+    } else {
+      eq(spec.stdin, nasty, id + ".buildRun delivers the exact unmodified prompt via stdin")
+    }
+  }
 }
 
 {
@@ -233,17 +251,15 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
 }
 
 {
-  // Antigravity: argv order and event schema below are both verified
-  // against a real successful `agy --conversation <uuid> --print '<prompt>'
-  // --output-format stream-json` run (the task's originally-specified flag
-  // order is broken — --print/--prompt is value-taking, not boolean, so it
-  // swallows the next token as the prompt; see AiAdapters.js buildRun).
+  // Antigravity: stream-json stdin/stdout protocol verified against a real
+  // `agy --input-format stream-json --output-format stream-json` run.
   const adapter = AiAdapters.get("agy")
 
-  const argv = adapter.buildRun("hello", "caller-uuid", AiConfig.defaults())
-  const printIdx = argv.indexOf("--print")
-  eq(argv[printIdx + 1], "hello", "agy buildRun binds the prompt as --print's own value, not a trailing positional")
-  assert(argv.indexOf("--conversation") < printIdx, "agy buildRun places --conversation before --print")
+  const spec = adapter.buildRun("hello", null, AiConfig.defaults())
+  eq(spec.argv[spec.argv.indexOf("--input-format") + 1], "stream-json", "agy buildRun enables stream-json stdin input")
+  eq(spec.argv[spec.argv.indexOf("--output-format") + 1], "stream-json", "agy buildRun enables stream-json stdout output")
+  assert(spec.argv.indexOf("--print") === -1 && spec.argv.indexOf("-p") === -1, "agy buildRun does not pass prompt via --print/-p argv")
+  eq(JSON.parse(spec.stdin), { event: "user", message: { content: "hello" } }, "agy buildRun sends prompt as stream-json user event on stdin")
 
   const ps = {}
   let text = ""
@@ -275,10 +291,13 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
   // OpenCode adapter tests
   const adapter = AiAdapters.get("opencode")
   assert(adapter !== null, "opencode adapter registered")
-  const argv = adapter.buildRun("hello", null, AiConfig.defaults())
-  assert(Array.isArray(argv) && argv.indexOf("hello") !== -1, "opencode buildRun contains prompt")
-  const argvExplicit = adapter.buildRun("hello", null, { model: "opencode/hy3-free" })
-  assert(argvExplicit.indexOf("--model") !== -1 && argvExplicit.indexOf("opencode/hy3-free") !== -1, "opencode buildRun with explicit model includes --model")
+  const spec = adapter.buildRun("hello", null, AiConfig.defaults())
+  assert(Array.isArray(spec.argv) && spec.argv.indexOf("hello") === -1, "opencode buildRun keeps prompt out of argv")
+  assert(spec.argv.join(" ").indexOf("</dev/null") !== -1, "opencode model lookup detaches sqlite3 from stdin so prompt pipe stays intact")
+  eq(spec.stdin, "hello", "opencode buildRun passes prompt via stdin")
+  const specExplicit = adapter.buildRun("hello", null, { model: "opencode/hy3-free" })
+  assert(specExplicit.argv.indexOf("--model") !== -1 && specExplicit.argv.indexOf("opencode/hy3-free") !== -1, "opencode buildRun with explicit model includes --model")
+  assert(specExplicit.argv.indexOf("hello") === -1 && specExplicit.stdin === "hello", "opencode buildRun with explicit model passes prompt via stdin only")
 
   const resumeArgv = adapter.buildResume("ses_12345", AiConfig.defaults())
   eq(resumeArgv[0], "opencode", "opencode buildResume calls opencode binary")
@@ -322,15 +341,18 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
   const adapter = AiAdapters.get("pi")
   assert(adapter !== null, "pi adapter registered")
 
-  const argv = adapter.buildRun("hello", null, AiConfig.defaults())
-  const pIdx = argv.indexOf("-p")
-  eq(argv[pIdx + 1], "hello", "pi buildRun binds the prompt as -p's own value (value-taking, like agy's --print)")
-  assert(argv.indexOf("--mode") !== -1 && argv[argv.indexOf("--mode") + 1] === "json", "pi buildRun streams NDJSON events")
-  assert(argv.indexOf("--no-tools") !== -1, "pi buildRun disables tools in headless overlay mode so shell/file-write tools cannot run without approval")
-  assert(argv.indexOf("--no-tools") < pIdx, "pi buildRun places --no-tools before -p")
-  const argvModel = adapter.buildRun("hello", null, { model: "opencode-go/qwen3.8-flash" })
-  assert(argvModel.indexOf("--model") !== -1 && argvModel.indexOf("opencode-go/qwen3.8-flash") !== -1, "pi buildRun with explicit model includes --model")
-  assert(argvModel.indexOf("--model") < argvModel.indexOf("-p"), "pi buildRun groups options before -p so --model can never be read as the prompt")
+  const spec = adapter.buildRun("hello", null, AiConfig.defaults())
+  const pIdx = spec.argv.indexOf("-p")
+  assert(pIdx !== -1 && pIdx === spec.argv.length - 1, "pi buildRun enables non-interactive -p mode without a positional prompt in argv")
+  assert(spec.argv.indexOf("hello") === -1, "pi buildRun keeps prompt out of argv")
+  eq(spec.stdin, "hello", "pi buildRun passes prompt via stdin")
+  assert(spec.argv.indexOf("--mode") !== -1 && spec.argv[spec.argv.indexOf("--mode") + 1] === "json", "pi buildRun streams NDJSON events")
+  assert(spec.argv.indexOf("--no-tools") !== -1, "pi buildRun disables tools in headless overlay mode so shell/file-write tools cannot run without approval")
+  assert(spec.argv.indexOf("--no-tools") < pIdx, "pi buildRun places --no-tools before -p")
+  const specModel = adapter.buildRun("hello", null, { model: "opencode-go/qwen3.8-flash" })
+  assert(specModel.argv.indexOf("--model") !== -1 && specModel.argv.indexOf("opencode-go/qwen3.8-flash") !== -1, "pi buildRun with explicit model includes --model")
+  assert(specModel.argv.indexOf("--model") < specModel.argv.indexOf("-p"), "pi buildRun groups options before -p")
+  assert(specModel.argv.indexOf("hello") === -1 && specModel.stdin === "hello", "pi buildRun with explicit model passes prompt via stdin only")
 
   const resumeArgv = adapter.buildResume("01a0736b-5551-7689-99ae-b04e08489f3a", AiConfig.defaults())
   eq(resumeArgv[0], "pi", "pi buildResume calls the pi binary")
@@ -408,7 +430,8 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
   const g1 = AiBackend.beginGeneration("first prompt")
   assert(g1.generation === 1 || g1.generation > 0, "beginGeneration returns a positive generation id")
   assert(Array.isArray(g1.argv) && g1.argv[0] === "setsid", "spawned argv is wrapped with setsid for group isolation")
-  assert(g1.argv.indexOf("first prompt") !== -1, "prompt reaches argv as one literal element, unwrapped")
+  assert(g1.argv.indexOf("first prompt") === -1, "prompt is never placed in spawned argv")
+  eq(g1.stdin, "first prompt", "prompt is returned on the private stdin channel")
 
   const genA = g1.generation
   let snap = AiBackend.handleLine(genA, '{"type":"system","subtype":"init","session_id":"sess-a","cwd":"/"}')
@@ -456,17 +479,18 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
 // exact QA-specified trigger: submit(gen1->A) -> cancel -> submit(gen2->B)
 // -> cancel -> submit(gen3) while gen1's CLI is still dying.
 {
-  function makeMockSlot() { return { running: false, gen: 0, command: null } }
+  function makeMockSlot() { return { running: false, gen: 0, command: null, stdinPayload: "" } }
 
   // Mirrors Find.qml's aiDispatchOrQueue(): the ONLY correct way to hand a
   // generation to a slot — must go through pickFreeSlot, must queue instead
   // of touching a busy slot.
-  function mockDispatch(slots, pendingBox, generation, argv) {
+  function mockDispatch(slots, pendingBox, generation, argv, stdinPayload) {
     var slot = AiBackend.pickFreeSlot(slots.A.running, slots.B.running)
-    if (slot === null) { pendingBox.value = { generation: generation, argv: argv }; return }
+    if (slot === null) { pendingBox.value = { generation: generation, argv: argv, stdin: stdinPayload || "" }; return }
     pendingBox.value = null
     var proc = slots[slot]
     proc.gen = generation
+    proc.stdinPayload = stdinPayload || ""
     proc.command = argv
     proc.running = true
   }
@@ -481,6 +505,7 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
     pendingBox.value = null
     var proc = slots[slot]
     proc.gen = pending.generation
+    proc.stdinPayload = pending.stdin || ""
     proc.command = pending.argv
     proc.running = true
   }
@@ -493,8 +518,9 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
 
   // submit gen1 -> dispatched onto A (both slots free, A wins ties)
   var g1 = AiBackend.beginGeneration("first")
-  mockDispatch(slots, pendingBox, g1.generation, g1.argv)
+  mockDispatch(slots, pendingBox, g1.generation, g1.argv, g1.stdin)
   eq(slots.A.gen, g1.generation, "gen1 dispatched onto slot A")
+  eq(slots.A.stdinPayload, "first", "gen1 stdin payload attached to slot A")
   assert(slots.A.running === true, "slot A is running gen1")
 
   // cancel — per the verified Quickshell fact, this does NOT make A stop
@@ -504,8 +530,9 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
 
   // submit gen2 -> A is still busy (still "dying"), so gen2 must land on B.
   var g2 = AiBackend.beginGeneration("second")
-  mockDispatch(slots, pendingBox, g2.generation, g2.argv)
+  mockDispatch(slots, pendingBox, g2.generation, g2.argv, g2.stdin)
   eq(slots.B.gen, g2.generation, "gen2 dispatched onto slot B because A is still busy")
+  eq(slots.B.stdinPayload, "second", "gen2 stdin payload attached to slot B")
   assert(pendingBox.value === null, "no queueing needed yet — B was free")
 
   // cancel again — B doesn't stop running either, for the same reason.
@@ -516,9 +543,10 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
   // ping-pong (A, B, A, B, ... with no busy-check) would overwrite
   // slots.A.gen to gen3 right here — this is exactly the bug.
   var g3 = AiBackend.beginGeneration("third")
-  mockDispatch(slots, pendingBox, g3.generation, g3.argv)
+  mockDispatch(slots, pendingBox, g3.generation, g3.argv, g3.stdin)
   assert(pendingBox.value !== null && pendingBox.value.generation === g3.generation,
     "gen3 is queued instead of dispatched, because both slots are still busy")
+  eq(pendingBox.value.stdin, "third", "queued gen3 preserves its stdin payload until a slot frees up")
   eq(slots.A.gen, g1.generation,
     "slot A's .gen is untouched while A is still dying — this is the actual P0-1 fix; a naive ping-pong would fail this assertion")
 
@@ -538,6 +566,7 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
   // Slot A is now verified free, so the queued gen3 is dispatched onto it
   // as a genuinely FRESH start (not a latched deferred one).
   eq(slots.A.gen, g3.generation, "queued gen3 is dispatched onto slot A only once A is verified free (running === false)")
+  eq(slots.A.stdinPayload, "third", "queued gen3 delivers its stdin payload once dispatched onto slot A")
   assert(slots.A.running === true, "slot A is now running gen3")
   assert(pendingBox.value === null, "the queue is drained")
 
@@ -590,14 +619,16 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
 }
 
 {
-  // Agy-style caller-id continuity + handoff argv, including the
-  // conversation_id override gotcha end to end.
+  // Agy returned-id continuity + stream-json stdin + handoff argv end to end.
   AiBackend.loadConfig(JSON.stringify({ agent: "agy" }))
   AiBackend.cancel()
   const g = AiBackend.beginGeneration("zebra test")
   const gen = g.generation
-  const callerUuid = g.argv[g.argv.indexOf("--conversation") + 1]
-  assert(/^[0-9a-f-]{36}$/i.test(callerUuid), "agy generation pre-seeds a caller UUID into argv")
+  assert(g.argv.indexOf("--input-format") !== -1 && g.argv[g.argv.indexOf("--input-format") + 1] === "stream-json",
+    "agy generation uses --input-format stream-json")
+  assert(g.argv.indexOf("zebra test") === -1, "agy generation keeps prompt out of argv")
+  eq(JSON.parse(g.stdin), { event: "user", message: { content: "zebra test" } },
+    "agy generation sends prompt as stream-json user frame on stdin")
 
   AiBackend.handleLine(gen, JSON.stringify({ event: "init", conversation_id: "server-assigned-id" }))
   AiBackend.handleLine(gen, JSON.stringify({ event: "step_update", step_update: { conversation_id: "server-assigned-id", step_index: 1, state: "DONE", step_type: "agent_response", text_delta: "ZEBRA" } }))
@@ -606,12 +637,10 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
   AiBackend.handleExit(gen, 0)
   const snap = drainToReady()
   eq(snap.state, "ready", "a tiny answer still settles to Ready after its typewriter ticks")
-  eq(snap.sessionRef, "server-assigned-id", "server-reported conversation_id overrides the caller-supplied uuid")
-  assert(snap.sessionRef !== callerUuid, "handoff never uses the caller uuid when the server reported a different id")
+  eq(snap.sessionRef, "server-assigned-id", "server-reported conversation_id becomes sessionRef")
 
   const resumeArgv = AiBackend.buildHandoffArgv()
-  assert(resumeArgv.indexOf("server-assigned-id") !== -1, "handoff argv resumes the server-confirmed id, not the caller guess")
-  assert(resumeArgv.indexOf(callerUuid) === -1, "handoff argv never references the stale caller uuid")
+  assert(resumeArgv.indexOf("server-assigned-id") !== -1, "handoff argv resumes the server-confirmed id")
 }
 
 {
@@ -625,7 +654,8 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
   assert(Array.isArray(g.argv), "pi generation produces an argv")
   assert(g.argv[0] === "setsid", "pi argv is process-group wrapped like every adapter")
   const pIdx = g.argv.indexOf("-p")
-  assert(pIdx !== -1 && g.argv[pIdx + 1] === "pi e2e test", "pi buildRun binds the prompt as -p's own value")
+  assert(pIdx !== -1 && g.argv.indexOf("pi e2e test") === -1, "pi buildRun passes -p without placing the prompt in argv")
+  eq(g.stdin, "pi e2e test", "pi generation passes prompt via stdin")
   eq(g.argv[g.argv.indexOf("--mode") + 1], "json", "pi buildRun streams NDJSON events")
   assert(g.argv.indexOf("--session-id") === -1, "pi buildRun never passes a caller session id (pi assigns its own)")
 
@@ -657,6 +687,7 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
   AiBackend.cancel()
   const g = AiBackend.beginGeneration("test")
   assert(g.argv === null, "unsupported agent never produces a spawn argv")
+  assert(g.stdin === null, "unsupported agent never produces a stdin payload")
   const snap = AiBackend.snapshot()
   eq(snap.state, "error", "unsupported agent lands directly in error state")
   assert(snap.canHandoff === false, "unsupported agent never allows handoff")
@@ -1210,6 +1241,18 @@ for (const id of ["claude", "codex", "agy", "opencode", "pi"]) {
   assert(findCode.indexOf("import qs.Commons as Commons") !== -1, "Find.qml imports qs.Commons as Commons for Qt 6.12")
   assert(!/(^|[^A-Za-z0-9_.])Color\./m.test(findCode), "Find.qml has no unqualified Color.* references")
   assert(!/(^|[^A-Za-z0-9_.])Color\./m.test(widgetCode), "Widget.qml has no unqualified Color.* references")
+
+  // 5. Private stdin transport regression checks on Find.qml.
+  assert(findCode.indexOf("root.aiDispatchOrQueue(result.generation, result.argv, result.stdin)") !== -1,
+    "Find.qml passes result.stdin to aiDispatchOrQueue")
+  assert(findCode.indexOf("aiProcA.write(aiProcA.stdinPayload)") !== -1,
+    "Find.qml writes prompt over aiProcA stdin")
+  assert(findCode.indexOf("aiProcB.write(aiProcB.stdinPayload)") !== -1,
+    "Find.qml writes prompt over aiProcB stdin")
+  assert(findCode.indexOf('Quickshell.execDetached(["wl-copy", root.aiSession.rawText])') === -1,
+    "Find.qml does not pass AI answer text to wl-copy via argv")
+  assert(findCode.indexOf("aiCopyProc.write(aiCopyProc.stdinPayload)") !== -1,
+    "Find.qml copies AI answers to wl-copy over stdin")
 }
 
 // ------------------------------------------------------------- summary ----

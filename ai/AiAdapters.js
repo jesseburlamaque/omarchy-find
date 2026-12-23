@@ -7,7 +7,7 @@
 //   binary                          executable name resolved on PATH
 //   capabilities                    { continuity, modelOverride, webSearchDetection, resumeBeforeExit }
 //   createSessionRef()              caller-generated session id, or null
-//   buildRun(prompt, sessionRef, config)     -> argv (array of strings)
+//   buildRun(prompt, sessionRef, config)     -> { argv: string[], stdin: string }
 //   buildResume(sessionRef, config)          -> argv (array of strings)
 //   parseLine(line, parserState)             -> array of normalized events
 //   classifyFailure(exitCode, stderrText)    -> { message, kind } | null
@@ -19,9 +19,10 @@
 //   { type: "activity", activity: "thinking" | "searching" }
 //   { type: "error",    message: "..." }
 //
-// Adapters never touch a shell string. Every argv element is passed through
-// to Quickshell's Process.command as a literal argument — see AiBackend.js
-// and Find.qml, which only ever assign arrays, never concatenate strings.
+// Prompt privacy: buildRun() NEVER places the user's prompt in argv (which is
+// readable via local process inspection such as /proc/<pid>/cmdline). Every
+// adapter passes the prompt over stdin instead, and Find.qml writes `stdin`
+// to the child pipe in onStarted before closing the write channel.
 
 function uuidv4() {
   // Local correlation id only (Antigravity conversation id) — Math.random()
@@ -104,9 +105,9 @@ var claudeAdapter = {
   createSessionRef: function() { return null },
 
   buildRun: function(prompt, sessionRef, config) {
-    var argv = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+    var argv = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
     if (config && config.model) argv.push("--model", config.model)
-    return argv
+    return { argv: argv, stdin: String(prompt) }
   },
 
   buildResume: function(sessionRef, config) {
@@ -200,8 +201,8 @@ var codexAdapter = {
   buildRun: function(prompt, sessionRef, config) {
     var argv = ["codex", "exec", "--skip-git-repo-check", "--json"]
     if (config && config.model) argv.push("--model", config.model)
-    argv.push(prompt)
-    return argv
+    argv.push("-")
+    return { argv: argv, stdin: String(prompt) }
   },
 
   buildResume: function(sessionRef, config) {
@@ -289,26 +290,26 @@ var agyAdapter = {
   label: "Antigravity",
   binary: "agy",
   capabilities: {
-    continuity: "caller-id",
+    continuity: "returned-id",
     modelOverride: true,
     webSearchDetection: false,
     resumeBeforeExit: false
   },
 
-  createSessionRef: function() { return uuidv4() },
+  createSessionRef: function() { return null },
 
-  // Flag-order gotcha (verified against the real CLI): --print/--prompt is a
-  // VALUE-TAKING flag, not a boolean switch — "Alias for --print" per
-  // `agy --help`. Putting a positional prompt after `--print --conversation
-  // <uuid> ...` makes --print swallow the literal string "--conversation" as
-  // the prompt and every other token becomes a stray positional, so agy runs
-  // with a garbage prompt (confirmed via a real transcript inspection: the
-  // model actually received "--conversation" as its request). The prompt
-  // MUST be the argv element immediately following --print.
+  // Verified against the real `agy` CLI: `--input-format stream-json` paired
+  // with `--output-format stream-json` reads one NDJSON user frame per line
+  // from stdin (`{"event":"user","message":{"content":"..."}}`) and exits
+  // cleanly once stdin is closed after the turn finishes, keeping the prompt
+  // completely out of child-process argv.
   buildRun: function(prompt, sessionRef, config) {
-    var argv = ["agy", "--conversation", sessionRef, "--print", prompt, "--output-format", "stream-json"]
+    var argv = ["agy", "--input-format", "stream-json", "--output-format", "stream-json"]
     if (config && config.model) argv.push("--model", config.model)
-    return argv
+    return {
+      argv: argv,
+      stdin: JSON.stringify({ event: "user", message: { content: String(prompt) } }) + "\n"
+    }
   },
 
   buildResume: function(sessionRef, config) {
@@ -317,20 +318,16 @@ var agyAdapter = {
     return argv
   },
 
-  // Schema verified against a real successful `agy --conversation <uuid>
-  // --print '<prompt>' --output-format stream-json` run (corrected argv
-  // order above):
+  // Schema verified against a real successful `agy --input-format stream-json
+  // --output-format stream-json` run (same event schema as `--print`):
   //   {"event":"init","conversation_id":"...","init":{...}}
   //   {"event":"step_update","step_update":{"conversation_id":"...","step_index":0,"state":"DONE","step_type":"user_input"}}
   //   {"event":"step_update","step_update":{...,"step_type":"checkpoint","duration_seconds":...}}
   //   {"event":"step_update","step_update":{...,"step_type":"agent_response","text_delta":"OK\n",...}}
   //   {"event":"result","result":{"conversation_id":"...","status":"SUCCESS","response":"OK\n",...}}
   //
-  // Confirmed 4/4: agy does NOT honor the caller-supplied --conversation
-  // uuid — it silently substitutes its own id and only warns on stderr
-  // ("conversation \"<uuid>\" not found"). The init event's conversation_id
-  // is therefore the ONLY authoritative sessionRef; it always overrides
-  // whatever caller-generated uuid seeded buildRun's argv.
+  // The init event's conversation_id is the authoritative sessionRef used by
+  // buildResume().
   parseLine: function(line, ps) {
     var obj = safeParse(line)
     if (obj === undefined || obj === null || typeof obj !== "object") return []
@@ -421,10 +418,16 @@ var opencodeAdapter = {
 
   buildRun: function(prompt, sessionRef, config) {
     if (config && config.model) {
-      return ["opencode", "run", "--format", "json", "--model", config.model, prompt]
+      return {
+        argv: ["opencode", "run", "--format", "json", "--model", config.model],
+        stdin: String(prompt)
+      }
     }
-    var script = 'M=$(sqlite3 ~/.local/share/opencode/opencode.db "SELECT json_extract(model, \'$.providerID\') || \'/\' || json_extract(model, \'$.id\') FROM session WHERE model IS NOT NULL ORDER BY time_updated DESC LIMIT 1;" 2>/dev/null); if [ -n "$M" ]; then exec opencode run --format json --model "$M" "$1"; else exec opencode run --format json "$1"; fi'
-    return ["sh", "-c", script, "sh", prompt]
+    var script = 'M=$(sqlite3 ~/.local/share/opencode/opencode.db "SELECT json_extract(model, \'$.providerID\') || \'/\' || json_extract(model, \'$.id\') FROM session WHERE model IS NOT NULL ORDER BY time_updated DESC LIMIT 1;" </dev/null 2>/dev/null); if [ -n "$M" ]; then exec opencode run --format json --model "$M"; else exec opencode run --format json; fi'
+    return {
+      argv: ["sh", "-c", script],
+      stdin: String(prompt)
+    }
   },
 
   buildResume: function(sessionRef, config) {
@@ -518,12 +521,9 @@ var piAdapter = {
 
   createSessionRef: function() { return null },
 
-  // Verified against real `pi -p '<prompt>' --mode json` runs: the prompt
-  // must be the argv element immediately following -p (same value-taking
-  // gotcha as agy's --print — a trailing positional after other options is
-  // likewise bound correctly, but keeping -p+prompt adjacent removes any
-  // ambiguity). Options are grouped BEFORE -p so --model can never be
-  // mistaken for the prompt value.
+  // Verified against real `pi --mode json --no-tools -p` runs: with piped
+  // stdin and no positional prompt arguments, Pi reads the prompt from stdin,
+  // runs once in non-interactive JSON mode, and exits cleanly.
   //
   // Pass --no-tools so headless overlay queries cannot run Pi's default
   // shell or file-write tools without interactive approval; full tool access
@@ -531,8 +531,8 @@ var piAdapter = {
   buildRun: function(prompt, sessionRef, config) {
     var argv = ["pi", "--mode", "json", "--no-tools"]
     if (config && config.model) argv.push("--model", config.model)
-    argv.push("-p", prompt)
-    return argv
+    argv.push("-p")
+    return { argv: argv, stdin: String(prompt) }
   },
 
   // pi scopes session files per project (working directory). The overlay
