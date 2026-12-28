@@ -16,7 +16,7 @@ Item {
   property var manifest: null
 
   property bool opened: false
-  // Starts narrow, expands when typing or button clicked.
+  // Starts narrow, expands when typing, pressing Enter, or clicking Expand.
   property bool expanded: false
   // Manual expansion persists when text is cleared.
   property bool manualExpand: false
@@ -171,6 +171,8 @@ Item {
     root.activeFilter = 0
     root.manualExpand = false
     root.sortMenuOpen = false
+    root.rawItems = []
+    displayModel.clear()
     root.setFilter(query)
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
@@ -1407,12 +1409,10 @@ Item {
             }
             event.accepted = true
           } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
-            if (root.isAiMode) {
-              // Key auto-repeat (held Enter) must never re-trigger submit/
-              // handoff — ignored outright rather than just deduped, since a
-              // repeat-fired submit while already Ready would otherwise
-              // restart a perfectly good finished answer (QA P0-3).
-              if (!event.isAutoRepeat) {
+            // Key auto-repeat (held Enter) must never re-trigger submit/
+            // handoff or expand and immediately activate a result (QA P0-3).
+            if (!event.isAutoRepeat) {
+              if (root.isAiMode) {
                 // Enter's meaning depends on the AiSession state (plan §5):
                 // idle/error -> submit (retry re-submits the same prompt);
                 // starting/running/draining/handoff -> no-op; ready ->
@@ -1421,11 +1421,13 @@ Item {
                 var aiState = root.aiSession ? root.aiSession.state : "idle"
                 if (aiState === "idle" || aiState === "error") root.aiSubmit()
                 else if (aiState === "ready") root.aiHandoff()
+              } else if (!root.expanded) {
+                root.expandForBrowse()
+              } else if (event.modifiers & Qt.AltModifier) {
+                root.openEnclosingFolder(root.selectedIndex)
+              } else {
+                root.activateIndex(root.selectedIndex)
               }
-            } else if (event.modifiers & Qt.AltModifier) {
-              root.openEnclosingFolder(root.selectedIndex)
-            } else {
-              root.activateIndex(root.selectedIndex)
             }
             event.accepted = true
           } else if (event.text && event.text.length === 1 && event.text.charCodeAt(0) >= 32 && event.text.charCodeAt(0) !== 127 && (event.modifiers === Qt.NoModifier || event.modifiers === Qt.ShiftModifier)) {
@@ -1545,20 +1547,38 @@ Item {
             anchors.right: parent.right
             anchors.top: parent.top
             anchors.topMargin: Math.round((root.headerHeight - expandButton.height) / 2)
-            width: expandLabel.implicitWidth + Style.space(18)
+            width: expandContent.implicitWidth + Style.space(18)
             height: Math.max(Style.space(26), Style.font.body + Style.space(10))
             radius: root.cornerRadius
             color: expandMouse.containsMouse ? root.chipHover : root.chipIdle
 
-            Text {
-              id: expandLabel
+            Row {
+              id: expandContent
               anchors.centerIn: parent
-              text: Backend.t(root.expanded ? "collapse" : "expand", root.locale)
-              textFormat: Text.PlainText
-              color: root.expanded ? root.foreground : root.accent
-              opacity: root.expanded ? 0.8 : 1
-              font.family: root.fontFamily
-              font.pixelSize: Math.max(10, Style.font.body - 1)
+              spacing: Style.space(6)
+
+              Text {
+                id: expandLabel
+                anchors.verticalCenter: parent.verticalCenter
+                text: Backend.t(root.expanded ? "collapse" : "expand", root.locale)
+                textFormat: Text.PlainText
+                color: root.expanded ? root.foreground : root.accent
+                opacity: root.expanded ? 0.8 : 1
+                font.family: root.fontFamily
+                font.pixelSize: Math.max(10, Style.font.body - 1)
+              }
+
+              Text {
+                id: expandShortcutHint
+                visible: !root.expanded
+                anchors.verticalCenter: parent.verticalCenter
+                text: "↵"
+                textFormat: Text.PlainText
+                color: root.accent
+                opacity: 0.72
+                font.family: root.fontFamily
+                font.pixelSize: Math.max(10, Style.font.body - 1)
+              }
             }
 
             MouseArea {
