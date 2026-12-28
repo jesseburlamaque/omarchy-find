@@ -30,6 +30,10 @@ Item {
 
   readonly property bool isGoogleSearch: /^\s*go\s+/i.test(root.filterText)
   readonly property string googleSearchTerms: isGoogleSearch ? root.filterText.replace(/^\s*go\s+/i, "").trim() : ""
+  readonly property bool isClipboardFilter: !!(Backend.FILTERS[root.activeFilter] && Backend.FILTERS[root.activeFilter].clipboard)
+  readonly property string clipboardHistoryPath: root.home + "/.local/state/omarchy/clipboard-history.json"
+  property var clipboardHistory: []
+  property var clipboardHistoryLastRawText: undefined
 
   // AI search mode ("ai <question>"). Mirrors the go-search prefix pattern
   // above. All AI state/behavior lives in AiBackend.js — this file only
@@ -153,7 +157,8 @@ Item {
     var idx = steps.indexOf(root.displayLimit)
     var nextIdx = (idx + 1) % steps.length
     root.displayLimit = steps[nextIdx]
-    root.presentResults(root.rawItems)
+    if (root.isClipboardFilter) root.presentClipboardResults()
+    else root.presentResults(root.rawItems)
   }
 
   function pluginId() {
@@ -173,6 +178,7 @@ Item {
     root.sortMenuOpen = false
     root.rawItems = []
     displayModel.clear()
+    clipboardHistoryFile.reload()
     root.setFilter(query)
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
@@ -272,7 +278,12 @@ Item {
           dir: Backend.t("googleSearch", root.locale),
           icon: "󰍉",
           isDir: false,
-          mtime: ""
+          mtimeMs: 0,
+          mtime: "",
+          previewImage: "",
+          entryType: "",
+          mime: "",
+          historyIndex: -1
         })
       }
       return
@@ -284,6 +295,12 @@ Item {
       // merely from typing; see plan §13).
       root.cancelProcs()
       displayModel.clear()
+      return
+    }
+
+    if (root.isClipboardFilter) {
+      root.cancelProcs()
+      root.presentClipboardResults()
       return
     }
 
@@ -314,6 +331,12 @@ Item {
     // chip while its replacement search is starting.
     root.rawItems = []
     displayModel.clear()
+    if (root.isClipboardFilter) {
+      root.cancelProcs()
+      clipboardHistoryFile.reload()
+      root.presentClipboardResults()
+      return
+    }
     root.runSearch()
   }
 
@@ -364,6 +387,11 @@ Item {
   function runSearch() {
     // Search only when expanded and not in Google search or AI mode.
     if (!root.expanded || root.isGoogleSearch || root.isAiMode) return
+    if (root.isClipboardFilter) {
+      root.cancelProcs()
+      root.presentClipboardResults()
+      return
+    }
     debounce.stop()
     root.searchGen++
     root.rerunPending = true
@@ -452,7 +480,11 @@ Item {
         icon: ranked[i].icon,
         isDir: ranked[i].isDir,
         mtimeMs: ms !== undefined ? ms : 0,
-        mtime: ms ? Backend.formatMtime(ms, now, root.locale) : ""
+        mtime: ms ? Backend.formatMtime(ms, now, root.locale) : "",
+        previewImage: "",
+        entryType: "",
+        mime: "",
+        historyIndex: -1
       })
     }
     if (root.selectedIndex >= displayModel.count) root.selectedIndex = displayModel.count - 1
@@ -520,7 +552,11 @@ Item {
         icon: ranked[i].icon,
         isDir: ranked[i].isDir,
         mtimeMs: ms !== undefined ? ms : 0,
-        mtime: ms ? Backend.formatMtime(ms, now, root.locale) : ""
+        mtime: ms ? Backend.formatMtime(ms, now, root.locale) : "",
+        previewImage: "",
+        entryType: "",
+        mime: "",
+        historyIndex: -1
       })
     }
     if (root.selectedIndex >= displayModel.count) root.selectedIndex = displayModel.count - 1
@@ -572,6 +608,10 @@ Item {
 
   function activateIndex(index) {
     if (index < 0 || index >= displayModel.count) return
+    if (root.isClipboardFilter) {
+      root.pasteClipboardIndex(index)
+      return
+    }
     var row = displayModel.get(index)
     if (!root.isAiMode) root.dismiss()
     root.openPath(row.path)
@@ -579,6 +619,10 @@ Item {
 
   function openEnclosingFolder(index) {
     if (index < 0 || index >= displayModel.count) return
+    if (root.isClipboardFilter) {
+      root.openClipboardIndex(index)
+      return
+    }
     var row = displayModel.get(index)
     root.dismiss()
     var target = row.isDir ? row.path : (row.path.slice(0, row.path.lastIndexOf("/")) || root.home)
@@ -587,6 +631,10 @@ Item {
 
   function copyPathToClipboard(index) {
     if (index < 0 || index >= displayModel.count) return
+    if (root.isClipboardFilter) {
+      root.copyClipboardIndex(index)
+      return
+    }
     var row = displayModel.get(index)
     root.dismiss()
     Quickshell.execDetached(["wl-copy", row.path])
@@ -595,9 +643,87 @@ Item {
   function openInTerminal(index) {
     if (index < 0 || index >= displayModel.count) return
     var row = displayModel.get(index)
+    if (root.isClipboardFilter && (!row.path || row.entryType !== "file")) return
     root.dismiss()
     var target = row.isDir ? row.path : (row.path.slice(0, row.path.lastIndexOf("/")) || root.home)
     Quickshell.execDetached(["bash", "-lc", "cd " + Util.shellQuote(target) + " && (xdg-terminal-exec || omarchy-default-terminal || $TERMINAL || kitty || foot || alacritty)"])
+  }
+
+  // System clipboard history (read-only) -----------------------------------
+  // Reads ~/.local/state/omarchy/clipboard-history.json written by Omarchy's
+  // built-in omarchy.clipboard plugin; actions delegate to omarchy-clipboard-*.
+
+  function clipboardBinDir() {
+    return (root.omarchyPath || "/usr/share/omarchy") + "/bin/"
+  }
+
+  function applyClipboardHistory(rawText) {
+    if (rawText === root.clipboardHistoryLastRawText) return
+    root.clipboardHistoryLastRawText = rawText
+    root.clipboardHistory = Backend.parseClipboardHistory(rawText)
+    if (root.opened && root.expanded && root.isClipboardFilter && !root.isGoogleSearch && !root.isAiMode) {
+      root.presentClipboardResults()
+    }
+  }
+
+  function presentClipboardResults() {
+    if (!root.isClipboardFilter || root.isGoogleSearch || root.isAiMode) return
+    var rows = Backend.filterClipboardEntries(root.clipboardHistory, root.filterText, root.displayLimit, root.home, root.locale)
+    displayModel.clear()
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i]
+      displayModel.append({
+        path: r.path,
+        name: r.name,
+        dir: r.dir,
+        icon: r.icon,
+        isDir: false,
+        mtimeMs: 0,
+        mtime: r.mtime,
+        previewImage: r.previewImage ? Util.fileUrl(r.previewImage) : "",
+        entryType: r.entryType,
+        mime: r.mime,
+        historyIndex: r.historyIndex
+      })
+    }
+    if (root.selectedIndex >= displayModel.count) root.selectedIndex = displayModel.count - 1
+    if (root.selectedIndex < 0) root.selectedIndex = 0
+    resultList.positionViewAtIndex(root.selectedIndex, ListView.Contain)
+  }
+
+  function pasteClipboardIndex(index) {
+    if (index < 0 || index >= displayModel.count) return
+    var row = displayModel.get(index)
+    root.dismiss()
+    var binDir = root.clipboardBinDir()
+    if (row.entryType === "image") {
+      Quickshell.execDetached([binDir + "omarchy-clipboard-paste-file", row.mime, row.path])
+    } else if (row.historyIndex >= 0) {
+      Quickshell.execDetached([binDir + "omarchy-clipboard-paste-text", "--shift-insert", "--history-index", String(row.historyIndex)])
+    }
+  }
+
+  function copyClipboardIndex(index) {
+    if (index < 0 || index >= displayModel.count) return
+    var row = displayModel.get(index)
+    root.dismiss()
+    var binDir = root.clipboardBinDir()
+    if (row.entryType === "image") {
+      Quickshell.execDetached([binDir + "omarchy-clipboard-paste-file", "--copy-only", row.mime, row.path])
+    } else if (row.historyIndex >= 0) {
+      Quickshell.execDetached([binDir + "omarchy-clipboard-paste-text", "--copy-only", "--history-index", String(row.historyIndex)])
+    }
+  }
+
+  function openClipboardIndex(index) {
+    if (index < 0 || index >= displayModel.count) return
+    var row = displayModel.get(index)
+    root.dismiss()
+    if (row.entryType === "file" && row.path) {
+      root.openPath(row.path)
+    } else if (row.historyIndex >= 0) {
+      Quickshell.execDetached([root.clipboardBinDir() + "omarchy-clipboard-open", "--history-index", String(row.historyIndex)])
+    }
   }
 
   // AI search mode ---------------------------------------------------------
@@ -984,6 +1110,18 @@ Item {
     onFileChanged: reload()
   }
 
+  // Read-only view of Omarchy's system clipboard history maintained by the
+  // built-in omarchy.clipboard plugin. Never written by omarchy-find.
+  FileView {
+    id: clipboardHistoryFile
+    path: root.clipboardHistoryPath
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.applyClipboardHistory(text())
+    onLoadFailed: root.applyClipboardHistory("[]")
+    onFileChanged: reload()
+  }
+
   // Covers config.json as well as ai.json — same parent directory, so the
   // one gap described above (nothing to watch until ~/.config/omarchy-find/
   // exists) is identical for both, and applyUserConfig() has the same
@@ -1319,7 +1457,7 @@ Item {
             }
             event.accepted = true
           } else if (event.modifiers & Qt.ControlModifier && event.key === Qt.Key_S) {
-            root.cycleSortMode()
+            if (!root.isClipboardFilter) root.cycleSortMode()
             event.accepted = true
           } else if (event.modifiers & Qt.ControlModifier && event.key === Qt.Key_L) {
             root.cycleDisplayLimit()
@@ -1425,6 +1563,8 @@ Item {
                 root.expandForBrowse()
               } else if (event.modifiers & Qt.AltModifier) {
                 root.openEnclosingFolder(root.selectedIndex)
+              } else if (root.isClipboardFilter && (event.modifiers & Qt.ShiftModifier)) {
+                root.copyClipboardIndex(root.selectedIndex)
               } else {
                 root.activateIndex(root.selectedIndex)
               }
@@ -1463,12 +1603,13 @@ Item {
               return root.cardHeight - chrome - root.aiChipRowHeight - root.aiMinAnswerHeight - root.contentSpacing * 3
             if (root.isGoogleSearch)
               return root.cardHeight - chrome - root.rowHeight - root.contentSpacing * 2
+            var gaps = 2 + (chips.visible ? 1 : 0) + (sortBar.visible ? 1 : 0) + (countLabel.visible ? 1 : 0)
             return root.cardHeight - chrome
                  - (chips.visible ? chips.height : 0)
                  - (sortBar.visible ? sortBar.height : 0)
                  - (countLabel.visible ? countLabel.implicitHeight : 0)
                  - root.rowHeight * root.searchMinVisibleRows
-                 - root.contentSpacing * (countLabel.visible ? 5 : 4)
+                 - root.contentSpacing * gaps
           }
           readonly property int maxLines: Math.max(1, Math.floor(Math.max(0, maxHeight - padding) / Math.max(1, lineHeight)))
           readonly property int targetHeight: Math.max(root.headerHeight,
@@ -1601,11 +1742,49 @@ Item {
           interactive: contentWidth > width
           boundsBehavior: Flickable.StopAtBounds
 
+          function ensureActiveChipVisible() {
+            var item = chipRepeater.itemAt(root.activeFilter)
+            if (!item || contentWidth <= width) {
+              contentX = 0
+              return
+            }
+            var left = item.x
+            var right = item.x + item.width
+            var maxX = Math.max(0, contentWidth - width)
+            if (left < contentX) {
+              contentX = Math.max(0, left)
+            } else if (right > contentX + width) {
+              contentX = Math.min(maxX, right - width)
+            }
+          }
+
+          onWidthChanged: ensureActiveChipVisible()
+          onContentWidthChanged: ensureActiveChipVisible()
+
+          Connections {
+            target: root
+            function onActiveFilterChanged() { chips.ensureActiveChipVisible() }
+          }
+
+          WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            target: null
+            onWheel: function(event) {
+              if (chips.contentWidth <= chips.width) return
+              var delta = event.angleDelta.x !== 0 ? event.angleDelta.x : event.angleDelta.y
+              if (delta === 0) return
+              var maxX = Math.max(0, chips.contentWidth - chips.width)
+              chips.contentX = Math.max(0, Math.min(maxX, chips.contentX - delta * 0.5))
+              event.accepted = true
+            }
+          }
+
           Row {
             id: chipRow
             spacing: Style.spacing.xs
 
             Repeater {
+              id: chipRepeater
               model: Backend.FILTERS
 
               delegate: Rectangle {
@@ -1615,7 +1794,7 @@ Item {
                 readonly property bool activeChip: index === root.activeFilter
 
                 height: Math.max(Style.space(26), Style.font.body + Style.space(10))
-                width: chipLabel.implicitWidth + Style.space(18)
+                width: chipLabel.implicitWidth + Style.space(14)
                 radius: root.cornerRadius
                 color: chip.activeChip
                   ? root.chipActive
@@ -1646,7 +1825,7 @@ Item {
 
         Row {
           id: sortBar
-          visible: root.expanded && !root.isGoogleSearch && !root.isAiMode
+          visible: root.expanded && !root.isGoogleSearch && !root.isAiMode && !root.isClipboardFilter
           anchors.horizontalCenter: parent.horizontalCenter
           spacing: Style.spacing.xs
 
@@ -1816,9 +1995,10 @@ Item {
         Item {
           visible: root.expanded && !root.isAiMode && (!root.isGoogleSearch || root.googleSearchTerms !== "")
           width: parent.width
+          readonly property int visibleGaps: 2 + (chips.visible ? 1 : 0) + (sortBar.visible ? 1 : 0) + (countLabel.visible ? 1 : 0)
           height: root.isGoogleSearch
             ? root.rowHeight
-            : Math.max(0, parent.height - searchField.height - (chips.visible ? chips.height : 0) - (sortBar.visible ? sortBar.height : 0) - (countLabel.visible ? countLabel.implicitHeight : 0) - footer.implicitHeight - root.contentSpacing * (countLabel.visible ? 5 : 4))
+            : Math.max(0, parent.height - searchField.height - (chips.visible ? chips.height : 0) - (sortBar.visible ? sortBar.height : 0) - (countLabel.visible ? countLabel.implicitHeight : 0) - footer.implicitHeight - root.contentSpacing * visibleGaps)
 
           ListView {
             id: resultList
@@ -1835,6 +2015,7 @@ Item {
               required property string dir
               required property string icon
               required property string mtime
+              required property string previewImage
 
               readonly property bool hasCursor: index === root.selectedIndex
 
@@ -1853,18 +2034,34 @@ Item {
                 color: root.accent
               }
 
-              Text {
+              Item {
                 id: rowIcon
                 anchors.left: parent.left
                 anchors.leftMargin: Style.spacing.sm + Style.space(4)
                 anchors.verticalCenter: parent.verticalCenter
-                width: Style.space(24)
-                horizontalAlignment: Text.AlignHCenter
-                text: rowRoot.icon
-                textFormat: Text.PlainText
-                color: rowRoot.hasCursor ? root.selectedText : root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.title
+                width: Style.space(26)
+                height: Style.space(26)
+
+                SizedImage {
+                  id: rowThumb
+                  visible: rowRoot.previewImage !== "" && status !== Image.Error
+                  anchors.fill: parent
+                  url: rowRoot.previewImage
+                  asynchronous: true
+                  smooth: true
+                }
+
+                Text {
+                  visible: rowRoot.previewImage === "" || rowThumb.status === Image.Error
+                  anchors.centerIn: parent
+                  width: parent.width
+                  horizontalAlignment: Text.AlignHCenter
+                  text: rowRoot.icon
+                  textFormat: Text.PlainText
+                  color: rowRoot.hasCursor ? root.selectedText : root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.title
+                }
               }
 
               Column {
@@ -1928,7 +2125,7 @@ Item {
             visible: !root.isGoogleSearch && displayModel.count === 0
 
             Text {
-              text: "󰈉"
+              text: root.isClipboardFilter ? "󰅌" : "󰈉"
               textFormat: Text.PlainText
               color: root.selectedText
               opacity: 0.8
@@ -1943,7 +2140,7 @@ Item {
                 ? Backend.t("searchingState", root.locale)
                 : (root.filterText
                    ? Backend.t("noResults", root.locale) + root.filterText + "\""
-                   : Backend.t("noRecent", root.locale))
+                   : Backend.t(root.isClipboardFilter ? "clipboardEmpty" : "noRecent", root.locale))
               textFormat: Text.PlainText
               color: root.foreground
               opacity: 0.7
@@ -1990,7 +2187,9 @@ Item {
             ? Backend.t("googleFooter", root.locale)
             : root.isAiMode
               ? root.aiFooterText()
-              : Backend.t("footer", root.locale)
+              : root.isClipboardFilter
+                ? Backend.t("clipboardFooter", root.locale)
+                : Backend.t("footer", root.locale)
           textFormat: Text.PlainText
           color: root.foreground
           opacity: 0.45

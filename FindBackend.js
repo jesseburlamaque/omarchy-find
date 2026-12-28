@@ -122,7 +122,7 @@ var MODEL3D_EXTS = [
 var LOCALES = {
   pt: {
     all: "Tudo", folders: "Pastas", systemFolders: "Pastas do Sistema", docs: "Documentos", images: "Imagens",
-    videos: "Vídeos", audio: "Áudio", code: "Código", recent: "Recentes",
+    videos: "Vídeos", audio: "Áudio", code: "Código", clipboard: "Clipboard", recent: "Recentes",
     today: "Hoje", yesterday: "Ontem",
     searchPlaceholder: "Buscar arquivos, pastas e mais…",
     searching: "buscando…", searchingState: "Buscando…",
@@ -130,8 +130,19 @@ var LOCALES = {
     maxLimit: "máx",
     noResults: "Sem resultados para \"",
     noRecent: "Nada recente por aqui",
+    clipboardEmpty: "Área de transferência vazia",
+    clipboardImage: "Imagem",
+    clipboardScreenshot: "Captura de tela",
+    clipboardText: "Texto",
+    clipboardLink: "Link",
+    clipboardLine: "linha",
+    clipboardLines: "linhas",
+    clipboardFile: "arquivo",
+    clipboardFiles: "arquivos",
+    clipboardChars: "caracteres",
     expand: "Expandir", collapse: "Recolher",
     footer: "↑↓ navegar · Tab trocar filtro · Ctrl+S ordenar · Ctrl+L limite · Enter abrir · Esc fechar\nAlt+Enter abrir pasta · Ctrl+C copiar caminho · Ctrl+T abrir terminal",
+    clipboardFooter: "↑↓ navegar · Tab trocar filtro · Enter colar · Ctrl+C copiar · Alt+Enter abrir · Esc fechar",
     googleSearch: "Busca no Google",
     searchGoogleFor: "Buscar no Google por \"",
     googleFooter: "Enter abrir no navegador · Esc fechar",
@@ -144,7 +155,7 @@ var LOCALES = {
   },
   en: {
     all: "All", folders: "Folders", systemFolders: "System Folders", docs: "Documents", images: "Images",
-    videos: "Videos", audio: "Audio", code: "Code", recent: "Recent",
+    videos: "Videos", audio: "Audio", code: "Code", clipboard: "Clipboard", recent: "Recent",
     today: "Today", yesterday: "Yesterday",
     searchPlaceholder: "Search files, folders and more…",
     searching: "searching…", searchingState: "Searching…",
@@ -152,8 +163,19 @@ var LOCALES = {
     maxLimit: "max",
     noResults: "No results for \"",
     noRecent: "Nothing recent here",
+    clipboardEmpty: "Clipboard is empty",
+    clipboardImage: "Image",
+    clipboardScreenshot: "Screenshot",
+    clipboardText: "Text",
+    clipboardLink: "Link",
+    clipboardLine: "line",
+    clipboardLines: "lines",
+    clipboardFile: "file",
+    clipboardFiles: "files",
+    clipboardChars: "chars",
     expand: "Expand", collapse: "Collapse",
     footer: "↑↓ navigate · Tab switch filter · Ctrl+S sort · Ctrl+L limit · Enter open · Esc close\nAlt+Enter open folder · Ctrl+C copy path · Ctrl+T open terminal",
+    clipboardFooter: "↑↓ navigate · Tab switch filter · Enter paste · Ctrl+C copy · Alt+Enter open · Esc close",
     googleSearch: "Google Search",
     searchGoogleFor: "Search Google for \"",
     googleFooter: "Enter open in browser · Esc close",
@@ -212,7 +234,8 @@ var FILTERS = [
   { id: "images",        label: "Images",         dirs: false, files: true,  exts: IMAGES_EXTS, hidden: false },
   { id: "videos",        label: "Videos",         dirs: false, files: true,  exts: VIDEOS_EXTS, hidden: false },
   { id: "audio",         label: "Audio",          dirs: false, files: true,  exts: AUDIO_EXTS,  hidden: false },
-  { id: "code",          label: "Code",           dirs: false, files: true,  exts: CODE_EXTS,   hidden: false }
+  { id: "code",          label: "Code",           dirs: false, files: true,  exts: CODE_EXTS,   hidden: false },
+  { id: "clipboard",     label: "Clipboard",      dirs: false, files: false, exts: [],          hidden: false, clipboard: true }
 ]
 
 function isSubsequence(needle, haystack) {
@@ -666,4 +689,254 @@ function composeDeadKey(pending, key, text) {
   if (text.length !== 1 || code < 32 || code === 127) return { consumed: false, pending: 0, insert: "" }
   var insert = d.map[text] !== undefined ? d.map[text] : (text === " " ? d.ch : d.ch + text)
   return { consumed: true, pending: 0, insert: insert }
+}
+
+// ---- System clipboard history (read-only) ---------------------------------
+// Reads Omarchy's ~/.local/state/omarchy/clipboard-history.json written by the
+// built-in omarchy.clipboard plugin. Never writes to the file; pasting/copying
+// delegates to omarchy-clipboard-* with the original JSON array index so large
+// or sensitive entries stay off argv and are never truncated.
+
+var CLIPBOARD_TEXT_LIMIT = 8192
+var CLIPBOARD_PREVIEW_LIMIT = 200
+
+function isSafeLocalPath(path) {
+  var p = String(path || "")
+  return p.charAt(0) === "/" && p.indexOf("\0") === -1
+}
+
+function decodeFileUri(uri) {
+  var value = String(uri || "").trim()
+  if (value.indexOf("file://") !== 0) return ""
+  var path = value.substring(7)
+  if (path.indexOf("localhost/") === 0) path = path.substring(9)
+  if (path.charAt(0) !== "/") return ""
+  try { path = decodeURIComponent(path) } catch (e) { /* keep raw path */ }
+  return isSafeLocalPath(path) ? path : ""
+}
+
+function clipboardFilePaths(text) {
+  var lines = String(text || "").split(/\r?\n/)
+  var paths = []
+  for (var i = 0; i < lines.length; i++) {
+    var trimmed = lines[i].trim()
+    if (!trimmed || trimmed.charAt(0) === "#") continue
+    var path = decodeFileUri(trimmed)
+    if (!path) return []
+    paths.push(path)
+  }
+  return paths
+}
+
+function isClipboardImageFilePath(path) {
+  return /\.(png|jpe?g|webp|gif|bmp|tiff?)$/i.test(String(path || ""))
+}
+
+function capClipboardText(text) {
+  var str = String(text || "")
+  if (str.length <= CLIPBOARD_TEXT_LIMIT) return str
+  // Cut on a line break so a file:// URI does not truncate into a bogus path.
+  var cut = str.lastIndexOf("\n", CLIPBOARD_TEXT_LIMIT)
+  return str.slice(0, cut > 0 ? cut : CLIPBOARD_TEXT_LIMIT)
+}
+
+function truncateLine(str, maxLen) {
+  var s = String(str || "")
+  if (s.length <= maxLen) return s
+  return s.slice(0, maxLen - 1) + "…"
+}
+
+function normalizeClipboardEntry(value, historyIndex) {
+  if (typeof value === "string") {
+    if (value.trim().length === 0) return null
+    return {
+      type: "text",
+      text: capClipboardText(value),
+      fullLength: value.length,
+      historyIndex: historyIndex
+    }
+  }
+
+  if (!value || typeof value !== "object") return null
+
+  var type = String(value.type || value.kind || "")
+  if (type === "text") {
+    var text = typeof value.text === "string" ? value.text : ""
+    if (text.trim().length === 0) return null
+    return {
+      type: "text",
+      text: capClipboardText(text),
+      fullLength: text.length,
+      historyIndex: historyIndex
+    }
+  }
+
+  if (type === "image") {
+    var path = typeof value.path === "string" ? value.path : ""
+    if (!isSafeLocalPath(path)) return null
+    return {
+      type: "image",
+      path: path,
+      mime: typeof value.mime === "string" && value.mime.trim() ? value.mime.trim() : "image/png",
+      capturedAt: value.capturedAt !== undefined && value.capturedAt !== null ? String(value.capturedAt) : "",
+      historyIndex: historyIndex
+    }
+  }
+
+  return null
+}
+
+function parseClipboardHistory(rawText) {
+  var trimmed = (rawText === null || rawText === undefined) ? "" : String(rawText).trim()
+  if (!trimmed) return []
+  var parsed
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch (e) {
+    return []
+  }
+  if (!Array.isArray(parsed)) return []
+
+  var out = []
+  for (var i = 0; i < parsed.length; i++) {
+    var entry = normalizeClipboardEntry(parsed[i], i)
+    if (entry) out.push(entry)
+  }
+  return out
+}
+
+function isUrlText(text) {
+  return /^https?:\/\/\S+$/i.test(String(text || "").trim())
+}
+
+function clipboardEntrySearchText(entry, paths, locale) {
+  if (entry.type === "image") {
+    var label = entry.mime === "image/png" ? t("clipboardScreenshot", locale) : t("clipboardImage", locale)
+    return "image screenshot imagem captura " + label + " " + entry.mime + " " + (entry.capturedAt || "")
+  }
+  if (paths.length > 0) {
+    return paths.join(" ") + " " + entry.text
+  }
+  return entry.text
+}
+
+function matchesAllClipboardTerms(haystack, query) {
+  var rawTerms = stripAccents(String(query || "").trim().toLowerCase()).split(/\s+/)
+  var norm = stripAccents(String(haystack || "").toLowerCase())
+  for (var i = 0; i < rawTerms.length; i++) {
+    var term = rawTerms[i]
+    if (!term) continue
+    if (norm.indexOf(term) === -1) return false
+  }
+  return true
+}
+
+function formatClipboardRow(entry, home, locale) {
+  if (entry.type === "image") {
+    var isScreenshot = entry.mime === "image/png"
+    var imgLabel = t(isScreenshot ? "clipboardScreenshot" : "clipboardImage", locale)
+    return {
+      entryType: "image",
+      name: imgLabel,
+      dir: entry.mime,
+      icon: "󰋩",
+      path: entry.path,
+      previewImage: entry.path,
+      mime: entry.mime,
+      historyIndex: entry.historyIndex,
+      isDir: false,
+      mtimeMs: 0,
+      mtime: entry.capturedAt || ""
+    }
+  }
+
+  var paths = clipboardFilePaths(entry.text)
+  if (paths.length > 0) {
+    var singlePath = paths.length === 1 ? paths[0] : ""
+    var singleName = singlePath ? basename(singlePath) : ""
+    var previewImg = (singlePath && isClipboardImageFilePath(singlePath)) ? singlePath : ""
+    var fileLabel = paths.length === 1
+      ? singleName
+      : paths.length + " " + t(paths.length === 1 ? "clipboardFile" : "clipboardFiles", locale)
+    var subDir
+    if (paths.length === 1) {
+      subDir = parentDir(singlePath, home)
+    } else {
+      var names = []
+      for (var k = 0; k < paths.length && k < 4; k++) names.push(basename(paths[k]))
+      subDir = names.join(", ") + (paths.length > 4 ? "…" : "")
+    }
+    return {
+      entryType: "file",
+      name: truncateLine(fileLabel, CLIPBOARD_PREVIEW_LIMIT),
+      dir: truncateLine(subDir, CLIPBOARD_PREVIEW_LIMIT),
+      icon: singlePath ? iconFor(singleName, false) : "󰈔",
+      path: singlePath,
+      previewImage: previewImg,
+      mime: "text/plain",
+      historyIndex: entry.historyIndex,
+      isDir: false,
+      mtimeMs: 0,
+      mtime: ""
+    }
+  }
+
+  var trimmed = entry.text.trim()
+  var rawLines = trimmed.split(/\r?\n/)
+  var nonEmptyLines = []
+  for (var j = 0; j < rawLines.length; j++) {
+    var cleaned = rawLines[j].replace(/\s+/g, " ").trim()
+    if (cleaned) nonEmptyLines.push(cleaned)
+  }
+
+  var title = truncateLine(nonEmptyLines.length > 0 ? nonEmptyLines[0] : trimmed.replace(/\s+/g, " "), CLIPBOARD_PREVIEW_LIMIT)
+  var isLink = isUrlText(trimmed)
+  var subtitle
+  if (isLink) {
+    subtitle = t("clipboardLink", locale)
+  } else if (rawLines.length > 1) {
+    var lineCountStr = rawLines.length + " " + t("clipboardLines", locale)
+    subtitle = nonEmptyLines.length > 1
+      ? truncateLine(lineCountStr + " · " + nonEmptyLines[1], CLIPBOARD_PREVIEW_LIMIT)
+      : lineCountStr
+  } else {
+    var charCount = entry.fullLength !== undefined ? entry.fullLength : entry.text.length
+    subtitle = t("clipboardText", locale) + " · " + charCount + " " + t("clipboardChars", locale)
+  }
+
+  return {
+    entryType: "text",
+    name: title,
+    dir: subtitle,
+    icon: isLink ? "󰖟" : "󰅌",
+    path: "",
+    previewImage: "",
+    mime: "text/plain",
+    historyIndex: entry.historyIndex,
+    isDir: false,
+    mtimeMs: 0,
+    mtime: ""
+  }
+}
+
+function filterClipboardEntries(entries, query, limit, home, locale) {
+  var list = Array.isArray(entries) ? entries : []
+  var max = limit === undefined || limit === null ? DISPLAY_LIMIT : Math.max(0, Number(limit))
+  if (isNaN(max) || max === 0) return []
+  var hasQuery = String(query || "").trim().length > 0
+  var out = []
+
+  for (var i = 0; i < list.length; i++) {
+    var entry = list[i]
+    if (!entry) continue
+    if (hasQuery) {
+      var paths = entry.type === "text" ? clipboardFilePaths(entry.text) : []
+      var hay = clipboardEntrySearchText(entry, paths, locale)
+      if (!matchesAllClipboardTerms(hay, query)) continue
+    }
+    out.push(formatClipboardRow(entry, home, locale))
+    if (out.length >= max) break
+  }
+
+  return out
 }

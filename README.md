@@ -26,7 +26,7 @@ Whether you are looking for deeply nested project files, academic papers, media 
 
 - **Blazing Fast Search:** Real-time indexing powered by `fd` with smart multi-term matching and automatic noise filtering (`.git`, `node_modules`, `.cache`, `.venv`, electron storages, trash, etc.), plus [user-configurable excludes](#search-configuration-configjson) for slow network mounts.
 - **Full-Path Awareness:** Matches both filenames and parent folder structures (e.g. typing `config` or `hypr` accurately locates `~/.config/hypr`).
-- **Smart Type Categorization:** Dedicated filters for All files, Non-hidden Folders, System Folders (configs & dotfiles), Documents, Multimedia, and Code.
+- **Smart Type Categorization:** Dedicated filters for All files, Non-hidden Folders, System Folders (configs & dotfiles), Documents, Multimedia, Code, and **System Clipboard** history (text, links, files, and images with thumbnails).
 - **Dynamic Sorting & Results Limits:** On-the-fly reordering (Relevance, Recent, Oldest, A-Z, Z-A) and customizable display limits.
 - **AI & Web Search Hub:** Query your preferred local AI coding agent (`ai <query>`) or jump directly to Google search (`go <query>`).
 - **Native Shell Aesthetics:** Automatically follows active Omarchy themes, colors, and typography, with status bar widget and CLI integration.
@@ -195,9 +195,10 @@ You can summon Omarchy Find in four convenient ways:
 | `Tab` | Cycle through type filters |
 | `Ctrl+S` | Cycle through sort modes (Relevance, Recent, Oldest, A-Z, Z-A) |
 | `Ctrl+L` or click count | Cycle result display limit thresholds (15, 30, 60, 100, 200) |
-| `Enter` or click | Expand overlay when collapsed, or open selected file or folder with default application |
-| `Alt+Enter` | Open enclosing folder in default file manager |
-| `Ctrl+C` | Copy absolute file/folder path to clipboard (`wl-copy`) |
+| `Enter` or click | Expand overlay when collapsed, open selected file/folder, or paste selected item in Clipboard tab |
+| `Shift+Enter` | Copy selected Clipboard item without pasting |
+| `Alt+Enter` | Open enclosing folder in default file manager (or open selected Clipboard item) |
+| `Ctrl+C` | Copy absolute file/folder path (or copy selected Clipboard item) to clipboard |
 | `Ctrl+T` | Open terminal at selected item's directory |
 | `Ctrl+W` / `Ctrl+Backspace` | Delete previous word in search input |
 | `Ctrl+U` | Clear entire search query |
